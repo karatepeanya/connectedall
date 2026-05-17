@@ -1,5 +1,6 @@
 # all_mention_repost_bot_final.py
 import os, re, html, time, asyncio, logging, sqlite3, csv, io
+import aiohttp
 from datetime import datetime, timedelta
 from collections import deque
 from typing import Optional, List, Tuple
@@ -13,6 +14,7 @@ from telegram.ext import (
 )
 
 logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 DB_PATH = os.getenv("DB_PATH", "members.db")
 ADMIN_ONLY = True
@@ -20,6 +22,85 @@ CHUNK_SIZE = 50
 SLOWMODE_PAUSE = 1.2
 WRAP_USER_TEXT = True
 PREFIX_TEMPLATE = "<b>⚡ Сообщение для всех:</b>\n"
+
+# ========= Weeek config =========
+WEEEK_TOKEN        = os.getenv("WEEEK_API_TOKEN", "")
+WEEEK_PROJECT_ID   = os.getenv("WEEEK_PROJECT_ID", "")       # int ID проекта в Weeek
+WEEEK_COLUMN_ID    = os.getenv("WEEEK_BOARD_COLUMN_ID", "")  # int ID колонки доски
+WEEEK_SYNC_CRM     = os.getenv("WEEEK_SYNC_CRM", "1") == "1"  # синхронизировать контакты CRM
+WEEEK_BASE         = "https://api.weeek.net/public/v1"
+
+
+# ========= Weeek API client =========
+class WeeekClient:
+    def __init__(self, token: str):
+        self._headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+    async def _request(self, method: str, path: str, **kwargs):
+        url = f"{WEEEK_BASE}{path}"
+        try:
+            async with aiohttp.ClientSession(headers=self._headers) as session:
+                async with session.request(method, url, **kwargs) as resp:
+                    data = await resp.json(content_type=None)
+                    if resp.status >= 400:
+                        logger.warning("Weeek %s %s → %s %s", method, path, resp.status, data)
+                        return None
+                    return data
+        except Exception as exc:
+            logger.warning("Weeek request error: %s", exc)
+            return None
+
+    async def create_task(self, title: str, description: str = "", day: str | None = None) -> int | None:
+        if not WEEEK_PROJECT_ID or not WEEEK_COLUMN_ID:
+            return None
+        body: dict = {
+            "title": title[:250],
+            "description": description,
+            "projectId": int(WEEEK_PROJECT_ID),
+            "boardColumnId": int(WEEEK_COLUMN_ID),
+            "locations": [{"projectId": int(WEEEK_PROJECT_ID), "boardColumnId": int(WEEEK_COLUMN_ID)}],
+        }
+        if day:
+            body["day"] = day
+        data = await self._request("POST", "/tm/tasks", json=body)
+        if data and "task" in data:
+            return data["task"].get("id")
+        if data and "id" in data:
+            return data["id"]
+        return None
+
+    async def update_task(self, task_id: int, title: str | None = None, description: str | None = None):
+        body: dict = {}
+        if title is not None:
+            body["title"] = title[:250]
+        if description is not None:
+            body["description"] = description
+        if not body:
+            return
+        await self._request("PUT", f"/tm/tasks/{task_id}", json=body)
+
+    async def complete_task(self, task_id: int):
+        await self._request("POST", f"/tm/tasks/{task_id}/complete", json={})
+
+    async def delete_task(self, task_id: int):
+        await self._request("DELETE", f"/tm/tasks/{task_id}")
+
+    async def create_contact(self, name: str, username: str | None = None) -> int | None:
+        body: dict = {"name": name}
+        if username:
+            body["description"] = f"Telegram: @{username}"
+        data = await self._request("POST", "/crm/contacts", json=body)
+        if data and "contact" in data:
+            return data["contact"].get("id")
+        if data and "id" in data:
+            return data["id"]
+        return None
+
+
+def _weeek() -> WeeekClient | None:
+    if not WEEEK_TOKEN:
+        return None
+    return WeeekClient(WEEEK_TOKEN)
 
 MAIN_MENU = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton("🎟 Записаться"), KeyboardButton("🗒 Мои записи")],
@@ -44,7 +125,8 @@ def _ensure_schema(conn: sqlite3.Connection):
         full_name TEXT NOT NULL,
         username TEXT,
         phone TEXT,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        weeek_contact_id INTEGER
     )""")
     conn.execute("""CREATE TABLE IF NOT EXISTS events(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -58,7 +140,8 @@ def _ensure_schema(conn: sqlite3.Connection):
         created_by INTEGER NOT NULL,
         created_at INTEGER NOT NULL,
         body_text TEXT,
-        photo_file_id TEXT
+        photo_file_id TEXT,
+        weeek_task_id INTEGER
     )""")
     conn.execute("""CREATE TABLE IF NOT EXISTS registrations(
         event_id INTEGER NOT NULL,
@@ -70,6 +153,15 @@ def _ensure_schema(conn: sqlite3.Connection):
         key TEXT PRIMARY KEY,
         value TEXT
     )""")
+    # migrations for existing databases
+    for col, ddl in [
+        ("weeek_task_id",    "ALTER TABLE events ADD COLUMN weeek_task_id INTEGER"),
+        ("weeek_contact_id", "ALTER TABLE users  ADD COLUMN weeek_contact_id INTEGER"),
+    ]:
+        try:
+            conn.execute(ddl)
+        except sqlite3.OperationalError:
+            pass  # column already exists
 
 def db_exec(sql, params=()):
     with sqlite3.connect(DB_PATH) as conn:
@@ -101,6 +193,11 @@ def upsert_member(chat_id, user, is_member: bool):
           getattr(user, 'last_name', None),
           getattr(user, 'username', None),
           1 if is_member else 0, int(time.time())))
+    if is_member:
+        first = user.first_name or ""
+        last = getattr(user, 'last_name', None) or ""
+        full = f"{first} {last}".strip() or f"user_{user.id}"
+        asyncio.ensure_future(weeek_sync_member_contact(user.id, full, getattr(user, 'username', None)))
 
 def get_members(chat_id) -> List[Tuple[int,str,str,str]]:
     return db_exec("SELECT user_id, first_name, last_name, username FROM members WHERE chat_id=? AND is_member=1",
@@ -271,6 +368,57 @@ def get_event(event_id):
 def set_event_message_id(event_id, msg_id):
     db_exec("UPDATE events SET message_id=? WHERE id=?", (msg_id, event_id))
 
+def set_event_weeek_task_id(event_id: int, task_id: int):
+    db_exec("UPDATE events SET weeek_task_id=? WHERE id=?", (task_id, event_id))
+
+def get_event_weeek_task_id(event_id: int) -> int | None:
+    row = db_exec("SELECT weeek_task_id FROM events WHERE id=?", (event_id,)).fetchone()
+    return row[0] if row and row[0] else None
+
+def set_user_weeek_contact_id(user_id: int, contact_id: int):
+    db_exec("UPDATE users SET weeek_contact_id=? WHERE user_id=?", (contact_id, user_id))
+
+def get_user_weeek_contact_id(user_id: int) -> int | None:
+    row = db_exec("SELECT weeek_contact_id FROM users WHERE user_id=?", (user_id,)).fetchone()
+    return row[0] if row and row[0] else None
+
+
+async def weeek_sync_registrations(event_id: int):
+    """Update Weeek task description with current registration list."""
+    wk = _weeek()
+    if not wk:
+        return
+    task_id = get_event_weeek_task_id(event_id)
+    if not task_id:
+        return
+    rows = db_exec("""
+        SELECT u.full_name, u.username, r.registered_at
+        FROM registrations r
+        JOIN users u ON u.user_id = r.user_id
+        WHERE r.event_id=? ORDER BY r.registered_at
+    """, (event_id,)).fetchall()
+    if rows:
+        lines = [f"{i+1}. {fn} {'@'+un if un else ''}".strip()
+                 for i, (fn, un, _) in enumerate(rows)]
+        desc = "Список участников:\n" + "\n".join(lines)
+    else:
+        desc = "Участников пока нет."
+    await wk.update_task(task_id, description=desc)
+
+
+async def weeek_sync_member_contact(user_id: int, full_name: str, username: str | None):
+    """Create or note a Weeek CRM contact for a Telegram member."""
+    if not WEEEK_SYNC_CRM:
+        return
+    wk = _weeek()
+    if not wk:
+        return
+    if get_user_weeek_contact_id(user_id):
+        return  # already synced
+    contact_id = await wk.create_contact(full_name or "Unknown", username)
+    if contact_id:
+        set_user_weeek_contact_id(user_id, contact_id)
+
 def count_regs(event_id):
     return db_exec("SELECT COUNT(*) FROM registrations WHERE event_id=?", (event_id,)).fetchone()[0]
 
@@ -420,9 +568,19 @@ async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
     if action == "open":
         await toggle_event(event_id, True)
         await q.edit_message_text(f"Событие «{title}» открыто ✅", reply_markup=admin_only_kb(event_id, True))
+        wk = _weeek()
+        if wk:
+            task_id = get_event_weeek_task_id(event_id)
+            if task_id:
+                await wk.update_task(task_id, title=f"[ОТКРЫТО] {title}")
     elif action == "close":
         await toggle_event(event_id, False)
         await q.edit_message_text(f"Событие «{title}» закрыто ⛔", reply_markup=admin_only_kb(event_id, False))
+        wk = _weeek()
+        if wk:
+            task_id = get_event_weeek_task_id(event_id)
+            if task_id:
+                await wk.complete_task(task_id)
     elif action == "export":
         rows = await export_event_list(event_id)
         if not rows: return await q.answer("Пока никто не зарегистрировался.", show_alert=True)
@@ -441,6 +599,11 @@ async def handle_admin_callback(update: Update, context: ContextTypes.DEFAULT_TY
         await q.answer("Экспорт отправлен в ЛС.", show_alert=True)
     elif action == "del":
         try:
+            wk = _weeek()
+            if wk:
+                task_id = get_event_weeek_task_id(event_id)
+                if task_id:
+                    await wk.delete_task(task_id)
             db_exec("DELETE FROM registrations WHERE event_id=?", (event_id,))
             db_exec("DELETE FROM events WHERE id=?", (event_id,))
             try:
@@ -513,6 +676,7 @@ async def cb_leave(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await context.bot.send_message(q.from_user.id, "Редактирование недоступно.")
     remove_registration(event_id, q.from_user.id)
     await context.bot.send_message(chat_id=q.from_user.id, text="Ты удалён из списка.")
+    await weeek_sync_registrations(event_id)
 
 async def try_register_flow(update: Update, context: ContextTypes.DEFAULT_TYPE, event_id: int):
     ev = get_event(event_id)
@@ -572,6 +736,7 @@ async def fio_confirm_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     n = count_regs(event_id)
     leave_btn = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Выйти из списка", callback_data=f"leave_{event_id}")]])
     await context.bot.send_message(uid, f"✅ Ты в списке на «{ev[2]}». №{n}.", reply_markup=leave_btn)
+    await weeek_sync_registrations(event_id)
 
 # ========= Create Wizard (DM) =========
 async def create_start(update, context):
@@ -683,6 +848,16 @@ async def publish_event_from_wizard(update, context):
     except Exception: pass
     context.user_data.pop("wz", None); context.user_data.pop("wz_step", None)
     await context.bot.send_message(update.effective_chat.id, f"Событие создано. ID: {ev_id}")
+    # Weeek: создать задачу
+    wk = _weeek()
+    if wk:
+        day_str = None
+        if dl:
+            day_str = datetime.fromtimestamp(dl).strftime("%Y-%m-%d")
+        task_id = await wk.create_task(title, body or title, day=day_str)
+        if task_id:
+            set_event_weeek_task_id(ev_id, task_id)
+            logger.info("Weeek task %s created for event %s", task_id, ev_id)
 
 # ========= Private router (фикс конфликтов) =========
 async def private_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -713,6 +888,7 @@ async def private_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         n = count_regs(eid)
         context.user_data.pop("pending_event_id", None)
         leave_btn = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Выйти из списка", callback_data=f"leave_{eid}")]])
+        await weeek_sync_registrations(eid)
         return await update.message.reply_text(f"✅ Ты в списке. №{n}.", reply_markup=leave_btn)
 
     # 2) мастер создания поста
